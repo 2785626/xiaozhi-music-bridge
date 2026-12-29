@@ -48,6 +48,11 @@ METING_API = "https://meting.liveling.top/api"
 NETEASE_HOT_PLAYLIST = "3778678"
 TIMEOUT = 20
 
+# 清秋API (api.hk0.cc) 账号 key：带上提配额。Render 侧用环境变量 HK0_KEY 注入；
+# 为空则不带（无 key QPS10 对单设备流量也够用）。
+HK0_KEY = os.environ.get("HK0_KEY", "").strip()
+_HK0_HDRS = {"apikey": HK0_KEY} if HK0_KEY else None
+
 # 缓存：云端对同一首歌会反复调 detail（真机实测 90 秒 3 次），每次Oregon回国内
 # 上游要 2-7s，而设备侧流请求只有 5s headers 预算——缓存让重复调用变 <1ms。
 # 酷我直链有效期以小时计，60min TTL 安全。
@@ -67,9 +72,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # 302 不跟随，交给调用方读 Location（避免下载整首音频）
 
 
-def http_get(url: str):
+def http_get(url: str, extra_headers: dict = None):
     """GET，返回 (最终URL, bytes)。302 时返回 (Location, None)，不下载音频。"""
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    hdrs = {"User-Agent": UA, "Accept": "*/*"}
+    if extra_headers:
+        hdrs.update(extra_headers)
+    req = urllib.request.Request(url, headers=hdrs)
     opener = urllib.request.build_opener(_NoRedirect)
     try:
         resp = opener.open(req, timeout=TIMEOUT)
@@ -81,8 +89,8 @@ def http_get(url: str):
         raise RuntimeError(f"upstream HTTP {e.code}: {url} {body!r}")
 
 
-def http_json(url: str):
-    _, body = http_get(url)
+def http_json(url: str, extra_headers: dict = None):
+    _, body = http_get(url, extra_headers)
     return json.loads(body.decode("utf-8", "replace"))
 
 
@@ -101,7 +109,7 @@ def kuwo_search(keyword: str, page: int, limit: int):
         "type": "search", "keyword": keyword,
         "page": max(page - 1, 0), "limit": min(max(limit, 1), 20),
     })
-    d = http_json(f"{KUWO_API}?{q}")
+    d = http_json(f"{KUWO_API}?{q}", _HK0_HDRS)
     if d.get("code") != 200:
         return []
     out = []
@@ -120,13 +128,13 @@ def kuwo_detail(rid: str):
     base = f"{KUWO_API}?rid={urllib.parse.quote(rid)}"
     def _url():
         try:
-            d = http_json(base)
+            d = http_json(base, _HK0_HDRS)
             return ((d.get("data") or {}).get("url")) or ""
         except RuntimeError:
             return ""
     def _lyric():
         try:
-            d = http_json(base + "&type=lyric")
+            d = http_json(base + "&type=lyric", _HK0_HDRS)
             return ((d.get("data") or {}).get("lyric")) or ""
         except RuntimeError:
             return ""
@@ -382,13 +390,21 @@ class Handler(BaseHTTPRequestHandler):
             if seg == "searchmusicrecommendedlist":
                 size = int(body.get("Size") or 20)
                 data = do_recommended(keyword, size)
+                sys.stderr.write("[bridge]   rec kw=%r size=%s -> %d items\n" % (keyword, size, len(data)))
             else:
                 page = int(body.get("Page") or 1)
                 size = int(body.get("Size") or 20)
                 if not keyword:
                     return self._send(envelope(400, None, "缺少 Keyword"))
-                data = do_search(keyword, page, size)
-                prewarm([x.get("id", "") for x in data])
+                if keyword.startswith("$"):
+                    # 云端模板变量没插值就漏下来了（真机实测 control="$singer"）：
+                    # 直接搜 "$singer" 会得空列表 → 云端 500。兜底给热歌榜。
+                    sys.stderr.write("[bridge]   !! template keyword %r -> hot list\n" % keyword)
+                    data = do_recommended("", size)
+                else:
+                    data = do_search(keyword, page, size)
+                    prewarm([x.get("id", "") for x in data])
+                sys.stderr.write("[bridge]   search kw=%r page=%s -> %d items\n" % (keyword, page, len(data)))
         except Exception as e:
             return self._send(envelope(500, None, f"search error: {e}"))
         return self._send(envelope(200, data))
