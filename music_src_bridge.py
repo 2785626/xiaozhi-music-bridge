@@ -239,8 +239,6 @@ def do_search(keyword: str, page: int, size: int):
 
 
 def do_detail(song_id: str):
-    sid = song_id.strip()
-def do_detail(song_id: str):
     """带缓存的入口：同 id 在 TTL 内直接命中。"""
     sid = song_id.strip()
     with _LOCK:
@@ -308,6 +306,60 @@ def envelope(code, data, message="success"):
     return {"code": code, "message": message, "data": data}
 
 
+YINLIU_PAGE = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>音流接入 · 小智音乐桥</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#10141c;color:#e8ecf4;min-height:100vh;padding:28px 18px;max-width:560px;margin:0 auto}
+h1{font-size:26px;margin-bottom:6px}
+.sub{color:#8b94a7;font-size:14px;margin-bottom:22px}
+.card{background:#1a2130;border:1px solid #2a3348;border-radius:14px;overflow:hidden;margin-bottom:20px}
+.row{display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid #232c40}
+.row:last-child{border-bottom:none}
+.k{color:#8b94a7;font-size:13px;width:76px;flex-shrink:0}
+.v{font-size:14px;font-family:ui-monospace,Menlo,monospace;flex:1;word-break:break-all}
+button{background:#2b3a5e;color:#cdd7ee;border:none;border-radius:8px;padding:6px 12px;font-size:12px;cursor:pointer;flex-shrink:0}
+button:active{background:#3b4f7e}
+button.ok{background:#1f7a4d;color:#fff}
+.steps{background:#1a2130;border:1px solid #2a3348;border-radius:14px;padding:16px 16px 16px 34px;margin-bottom:16px}
+.steps li{font-size:14px;line-height:1.9;color:#c6cede}
+.steps b{color:#fff}
+.note{color:#69738a;font-size:12.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h1>🎵 音流接入</h1>
+<p class="sub">在音流 App 里添加下面这个资料库（一次性配置）</p>
+<div class="card">
+  <div class="row"><span class="k">类型</span><span class="v">Subsonic</span><button onclick="cp(this,'Subsonic')">复制</button></div>
+  <div class="row"><span class="k">服务器地址</span><span class="v">https://xiaozhi-music-hub.onrender.com</span><button onclick="cp(this,'https://xiaozhi-music-hub.onrender.com')">复制</button></div>
+  <div class="row"><span class="k">用户名</span><span class="v">admin</span><button onclick="cp(this,'admin')">复制</button></div>
+  <div class="row"><span class="k">密码</span><span class="v">BezgWAAi3kj9N5fzjr2u</span><button onclick="cp(this,'BezgWAAi3kj9N5fzjr2u')">复制</button></div>
+</div>
+<ol class="steps">
+  <li>打开<b>音流</b> → 「添加资料库」</li>
+  <li>服务类型选 <b>Subsonic</b>（不要选 Navidrome）</li>
+  <li>地址只填到域名，<b>不要</b>加 /rest/</li>
+  <li>保存登录，去搜索页搜歌，点歌即播</li>
+</ol>
+<p class="note">· 首次进入时曲库采集需要几分钟，稍等再刷新<br>· 在线搜索最多约 25 秒属正常<br>· 曲库源：网易云 / QQ / 酷我 / 酷狗 / 咪咕 / B站，免费可播曲目<br>· 服务器 15 分钟无访问会休眠，第一次打开约 30-60 秒唤醒</p>
+<script>
+function cp(btn, text){
+  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject())
+    .then(function(){btn.textContent='\2713 已复制';btn.classList.add('ok');setTimeout(function(){btn.textContent='复制';btn.classList.remove('ok')},1500)})
+    .catch(function(){var t=document.createElement('textarea');t.value=text;document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();btn.textContent='已复制';setTimeout(function(){btn.textContent='复制'},1500)});
+}
+</script>
+</body>
+</html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "MusicSrcBridge/1.0"
 
@@ -318,6 +370,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, html, code=200):
+        body = html.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
@@ -344,7 +404,7 @@ class Handler(BaseHTTPRequestHandler):
         # Render 探活用 HEAD（日志里打过 501），/health 回 200
         u = urllib.parse.urlparse(self.path)
         seg = self._route(u.path)
-        if seg in ("", "health", "ping"):
+        if seg in ("", "health", "ping", "yinliu"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", "0")
@@ -368,6 +428,8 @@ class Handler(BaseHTTPRequestHandler):
         seg = self._route(u.path)
         if seg in ("", "health", "ping"):
             return self._send(envelope(200, {"service": "music-src-bridge", "ok": True}))
+        if seg == "yinliu":
+            return self._send_html(YINLIU_PAGE)
         if seg != "getmusicdetail":
             return self._send(envelope(400, None, f"unknown endpoint: {u.path}"), 200)
         if not self._check_key():
