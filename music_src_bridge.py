@@ -33,6 +33,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -46,6 +47,15 @@ METING_API = "https://meting.liveling.top/api"
 # 网易云「热歌榜」歌单 id，推荐接口无关键词时用它兜底
 NETEASE_HOT_PLAYLIST = "3778678"
 TIMEOUT = 20
+
+# 缓存：云端对同一首歌会反复调 detail（真机实测 90 秒 3 次），每次Oregon回国内
+# 上游要 2-7s，而设备侧流请求只有 5s headers 预算——缓存让重复调用变 <1ms。
+# 酷我直链有效期以小时计，60min TTL 安全。
+_DETAIL_CACHE = {}
+_DETAIL_TTL = 3600
+_REC_CACHE = {}
+_REC_TTL = 600
+_LOCK = threading.Lock()
 
 API_KEY = ""  # 由 --key 注入；为空则不校验
 
@@ -211,6 +221,35 @@ def do_search(keyword: str, page: int, size: int):
 
 def do_detail(song_id: str):
     sid = song_id.strip()
+def do_detail(song_id: str):
+    """带缓存的入口：同 id 在 TTL 内直接命中。"""
+    sid = song_id.strip()
+    with _LOCK:
+        hit = _DETAIL_CACHE.get(sid)
+        if hit and time.time() - hit[0] < _DETAIL_TTL:
+            return dict(hit[1])
+    data = _do_detail_raw(sid)
+    if data.get("url"):
+        with _LOCK:
+            _DETAIL_CACHE[sid] = (time.time(), data)
+    return data
+
+
+def prewarm(song_ids, n=5):
+    """搜索返回后后台预解析前几首：云端选歌再调 detail 时已命中缓存。
+    0.4s 间隔错开，尊重酷我上游 QPS10。"""
+    def _one(sid):
+        try:
+            do_detail(sid)
+        except Exception:
+            pass
+    for i, sid in enumerate(song_ids[:n]):
+        if sid:
+            threading.Timer(i * 0.4, _one, args=(sid,)).start()
+
+
+def _do_detail_raw(song_id: str):
+    sid = song_id.strip()
     if sid.startswith("k"):
         url, lyric = kuwo_detail(sid[1:])
         if not url:  # 酷我拿不到就按网易云 id 再试一次
@@ -230,9 +269,17 @@ def do_detail(song_id: str):
 def do_recommended(keyword: str, size: int):
     if keyword:
         return do_search(keyword, 1, size or 20)
+    ck = ("hot", size or 20)
+    with _LOCK:
+        hit = _REC_CACHE.get(ck)
+        if hit and time.time() - hit[0] < _REC_TTL:
+            return hit[1]
     items = meting_playlist(NETEASE_HOT_PLAYLIST, size or 20)
     if not items:  # 榜单兜底失败就搜「热门歌曲」
         items = do_search("热门歌曲", 1, size or 20)
+    if items:
+        with _LOCK:
+            _REC_CACHE[ck] = (time.time(), items)
     return items
 
 
@@ -274,6 +321,20 @@ class Handler(BaseHTTPRequestHandler):
         return seg
 
     # -- 路由 --------------------------------------------------------------
+    def do_HEAD(self):
+        # Render 探活用 HEAD（日志里打过 501），/health 回 200
+        u = urllib.parse.urlparse(self.path)
+        seg = self._route(u.path)
+        if seg in ("", "health", "ping"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -327,6 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not keyword:
                     return self._send(envelope(400, None, "缺少 Keyword"))
                 data = do_search(keyword, page, size)
+                prewarm([x.get("id", "") for x in data])
         except Exception as e:
             return self._send(envelope(500, None, f"search error: {e}"))
         return self._send(envelope(200, data))
