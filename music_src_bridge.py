@@ -52,6 +52,7 @@ TIMEOUT = 20
 # 为空则不带（无 key QPS10 对单设备流量也够用）。
 HK0_KEY = os.environ.get("HK0_KEY", "").strip()
 _HK0_HDRS = {"apikey": HK0_KEY} if HK0_KEY else None
+URL_HTTPS = os.environ.get("URL_HTTPS", "0").strip().lower() not in ("", "0", "false")
 
 # 缓存：云端对同一首歌会反复调 detail（真机实测 90 秒 3 次），每次Oregon回国内
 # 上游要 2-7s，而设备侧流请求只有 5s headers 预算——缓存让重复调用变 <1ms。
@@ -95,8 +96,14 @@ def http_json(url: str, extra_headers: dict = None):
 
 
 def to_https(url: str) -> str:
-    """酷我直链回的是 http://，部分云端/设备播放器只认 https，统一升级。"""
-    if url.startswith("http://"):
+    """酷我直链升级 https（环境变量 URL_HTTPS=1 打开）。
+
+    默认关：真机对账（12-29 07:50 UTC）显示云端在 https 直链下
+    GetMusicRequestIdV2 → 500、search_music → 空结果；15:26 那轮 http 直链
+    时 request id 创建成功（只是流 headers 超时）。设备只从云端拉 opus 流、
+    不直连酷我，URL 只给云端 fetch 用——http 是已验证能用的那个。
+    """
+    if URL_HTTPS and url.startswith("http://"):
         return "https://" + url[len("http://"):]
     return url
 
