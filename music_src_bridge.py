@@ -33,9 +33,11 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
@@ -74,6 +76,13 @@ def http_json(url: str):
     return json.loads(body.decode("utf-8", "replace"))
 
 
+def to_https(url: str) -> str:
+    """酷我直链回的是 http://，部分云端/设备播放器只认 https，统一升级。"""
+    if url.startswith("http://"):
+        return "https://" + url[len("http://"):]
+    return url
+
+
 # ---------------------------------------------------------------- 酷我 (hk0)
 
 def kuwo_search(keyword: str, page: int, limit: int):
@@ -99,18 +108,21 @@ def kuwo_search(keyword: str, page: int, limit: int):
 
 def kuwo_detail(rid: str):
     base = f"{KUWO_API}?rid={urllib.parse.quote(rid)}"
-    url, lyric = "", ""
-    try:
-        d = http_json(base)
-        url = ((d.get("data") or {}).get("url")) or ""
-    except RuntimeError:
-        pass
-    try:
-        d = http_json(base + "&type=lyric")
-        lyric = ((d.get("data") or {}).get("lyric")) or ""
-    except RuntimeError:
-        pass
-    return url, lyric
+    def _url():
+        try:
+            d = http_json(base)
+            return ((d.get("data") or {}).get("url")) or ""
+        except RuntimeError:
+            return ""
+    def _lyric():
+        try:
+            d = http_json(base + "&type=lyric")
+            return ((d.get("data") or {}).get("lyric")) or ""
+        except RuntimeError:
+            return ""
+    with ThreadPoolExecutor(max_workers=2) as ex:  # url 与歌词并行，砍掉一趟串行往返
+        fu, fl = ex.submit(_url), ex.submit(_lyric)
+        return to_https(fu.result()), fl.result()
 
 
 # ---------------------------------------------------------------- 网易云 (meting)
@@ -143,15 +155,22 @@ def meting_search(keyword: str):
 
 def meting_detail(song_id: str):
     q = urllib.parse.urlencode({"server": "netease", "type": "url", "id": song_id})
-    url, _ = http_get(f"{METING_API}?{q}")  # 302 Location 即真实音频地址
-    lyric = ""
     q2 = urllib.parse.urlencode({"server": "netease", "type": "lrc", "id": song_id})
-    try:
-        _, body = http_get(f"{METING_API}?{q2}")
-        lyric = body.decode("utf-8", "replace")
-    except RuntimeError:
-        pass
-    return url or "", lyric
+    def _url():
+        try:
+            url, _ = http_get(f"{METING_API}?{q}")  # 302 Location 即真实音频地址
+            return url or ""
+        except RuntimeError:
+            return ""
+    def _lyric():
+        try:
+            _, body = http_get(f"{METING_API}?{q2}")
+            return body.decode("utf-8", "replace")
+        except RuntimeError:
+            return ""
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fu, fl = ex.submit(_url), ex.submit(_lyric)
+        return to_https(fu.result()), fl.result()
 
 
 def meting_playlist(playlist_id: str, limit: int):
@@ -264,6 +283,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        self._t0 = time.monotonic()
         u = urllib.parse.urlparse(self.path)
         seg = self._route(u.path)
         if seg in ("", "health", "ping"):
@@ -284,6 +304,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(envelope(200, data))
 
     def do_POST(self):
+        self._t0 = time.monotonic()
         u = urllib.parse.urlparse(self.path)
         seg = self._route(u.path)
         # 容错：契约路径可能带前缀（如 /music/SearchMusicList），按结尾段识别
@@ -311,7 +332,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(envelope(200, data))
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("[bridge] %s %s\n" % (self.address_string(), fmt % args))
+        ms = ""
+        t0 = getattr(self, "_t0", None)
+        if t0 is not None:
+            ms = " %.0fms" % ((time.monotonic() - t0) * 1000)
+        sys.stderr.write("[bridge] %s %s%s\n" % (self.address_string(), fmt % args, ms))
 
 
 def parse_qs_id(query: str):
