@@ -430,6 +430,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(envelope(200, {"service": "music-src-bridge", "ok": True}))
         if seg == "yinliu":
             return self._send_html(YINLIU_PAGE)
+        if seg == "probe":
+            # 调试路由：从 Render(Oregon) 侧探测任意 URL 的可达性
+            qs = urllib.parse.parse_qs(u.query)
+            target = (qs.get("u") or [""])[0]
+            info = {"url": target[:240]}
+            try:
+                req = urllib.request.Request(target, headers={
+                    "User-Agent": UA, "Referer": "https://www.kuwo.cn/",
+                    "Range": "bytes=0-4095"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = resp.read(4096)
+                    info["status"] = resp.status
+                    info["ctype"] = resp.headers.get("Content-Type", "")
+                    info["crange"] = resp.headers.get("Content-Range", "")
+                    info["head_hex"] = data[:12].hex()
+                    info["magic_ok"] = bool(
+                        data.startswith((b"ID3", b"fLaC", b"OggS", b"RIFF", b"MAC "))
+                        or data[4:8] == b"ftyp"
+                        or any(data[i] == 255 and data[i + 1] & 224 == 224
+                                for i in range(len(data) - 1)))
+                    info["body"] = data[:160].decode("utf-8", "replace")
+            except Exception as exc:
+                info["error"] = repr(exc)[:300]
+            return self._send_html(json.dumps(info, ensure_ascii=False))
         if seg != "getmusicdetail":
             return self._send(envelope(400, None, f"unknown endpoint: {u.path}"), 200)
         if not self._check_key():
