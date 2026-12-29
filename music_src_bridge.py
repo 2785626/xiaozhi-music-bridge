@@ -53,6 +53,7 @@ TIMEOUT = 20
 HK0_KEY = os.environ.get("HK0_KEY", "").strip()
 _HK0_HDRS = {"apikey": HK0_KEY} if HK0_KEY else None
 URL_HTTPS = os.environ.get("URL_HTTPS", "0").strip().lower() not in ("", "0", "false")
+KUWO_BR = os.environ.get("KUWO_BR", "3").strip() or "3"  # 1=FLAC 2=320k 3=128k 4=192k-ogg 5=Hi-Res
 
 # 缓存：云端对同一首歌会反复调 detail（真机实测 90 秒 3 次），每次Oregon回国内
 # 上游要 2-7s，而设备侧流请求只有 5s headers 预算——缓存让重复调用变 <1ms。
@@ -132,7 +133,10 @@ def kuwo_search(keyword: str, page: int, limit: int):
 
 
 def kuwo_detail(rid: str):
-    base = f"{KUWO_API}?rid={urllib.parse.quote(rid)}"
+    # br=3 → 128k mp3 (~4.3MB)：设备听的是云端现场转码的 opus，源码率几乎不影响
+    # 听感；320k=10.8MB 时云端 fetch+转码喂不动，真机三轮流全早断（4.8%/7.8%/31.8%）。
+    # KUWO_BR=2 可翻回 320k。
+    base = f"{KUWO_API}?rid={urllib.parse.quote(rid)}&br={KUWO_BR}"
     def _url():
         try:
             d = http_json(base, _HK0_HDRS)
