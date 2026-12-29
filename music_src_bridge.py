@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+music_src_bridge.py — 小智 (xiaozhi-plus-firmware) 自定义音乐源适配器
+====================================================================
+
+把两个已验证的免费华语音源包装成小智云端「音源API对接文档」要求的三接口契约：
+
+    http://101.35.234.159/music_src_doc.html
+
+    POST {base}/SearchMusicList              {"Keyword","Page"}  -> 歌曲列表
+    GET  {base}/GetMusicDetail?id=           -> {"url","lyric","id"}
+    POST {base}/SearchMusicRecommendedList   {"Keyword","Size"}  -> 歌曲列表
+
+上游音源（均免费、无需部署）：
+    * 酷我   https://api.hk0.cc/api/kuwo   搜索带专辑/时长，直链 320k，含歌词
+    * 网易云 https://meting.liveling.top   搜索/直链/歌词，已配 VIP Cookie
+
+歌曲 id 规则：酷我 = "k<rid>"，网易云 = "n<songid>"（GetMusicDetail 按前缀路由）。
+
+用法：
+    python3 music_src_bridge.py                 # 监听 0.0.0.0:9123
+    python3 music_src_bridge.py --port 8080 --key 你的密钥
+
+部署后在后台「设备编辑 → 高级设置 → 音乐源自定义配置」填入（单行 JSON）：
+
+    {"ApiKey":"","SearchMusicListApiUrl":"http://你的IP:9123/SearchMusicList","GetMusicDetailApiUrl":"http://你的IP:9123/GetMusicDetail","SearchMusicRecommendedListApiUrl":"http://你的IP:9123/SearchMusicRecommendedList"}
+
+零第三方依赖，仅需 Python 3.8+。
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+KUWO_API = "https://api.hk0.cc/api/kuwo"
+METING_API = "https://meting.liveling.top/api"
+# 网易云「热歌榜」歌单 id，推荐接口无关键词时用它兜底
+NETEASE_HOT_PLAYLIST = "3778678"
+TIMEOUT = 20
+
+API_KEY = ""  # 由 --key 注入；为空则不校验
+
+
+# ---------------------------------------------------------------- HTTP 工具
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # 302 不跟随，交给调用方读 Location（避免下载整首音频）
+
+
+def http_get(url: str):
+    """GET，返回 (最终URL, bytes)。302 时返回 (Location, None)，不下载音频。"""
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        resp = opener.open(req, timeout=TIMEOUT)
+        return resp.geturl(), resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            return e.headers.get("Location") or "", None
+        body = e.read()[:300]
+        raise RuntimeError(f"upstream HTTP {e.code}: {url} {body!r}")
+
+
+def http_json(url: str):
+    _, body = http_get(url)
+    return json.loads(body.decode("utf-8", "replace"))
+
+
+# ---------------------------------------------------------------- 酷我 (hk0)
+
+def kuwo_search(keyword: str, page: int, limit: int):
+    """page 为 1 起始的页码（契约），hk0 上游 0 起始。"""
+    q = urllib.parse.urlencode({
+        "type": "search", "keyword": keyword,
+        "page": max(page - 1, 0), "limit": min(max(limit, 1), 20),
+    })
+    d = http_json(f"{KUWO_API}?{q}")
+    if d.get("code") != 200:
+        return []
+    out = []
+    for x in (d.get("data") or {}).get("list") or []:
+        out.append({
+            "name": x.get("name", ""),
+            "album": x.get("album", ""),
+            "duration": int(x.get("duration") or 0),
+            "singer": x.get("artist", ""),
+            "id": "k" + str(x.get("rid") or x.get("id")),
+        })
+    return out
+
+
+def kuwo_detail(rid: str):
+    base = f"{KUWO_API}?rid={urllib.parse.quote(rid)}"
+    url, lyric = "", ""
+    try:
+        d = http_json(base)
+        url = ((d.get("data") or {}).get("url")) or ""
+    except RuntimeError:
+        pass
+    try:
+        d = http_json(base + "&type=lyric")
+        lyric = ((d.get("data") or {}).get("lyric")) or ""
+    except RuntimeError:
+        pass
+    return url, lyric
+
+
+# ---------------------------------------------------------------- 网易云 (meting)
+
+def meting_search(keyword: str):
+    q = urllib.parse.urlencode({"server": "netease", "type": "search", "id": keyword})
+    try:
+        arr = http_json(f"{METING_API}?{q}")
+    except RuntimeError:
+        return []
+    if not isinstance(arr, list):
+        return []
+    out = []
+    for x in arr:
+        sid = ""
+        u = x.get("url") or ""
+        if "id=" in u:
+            sid = u.split("id=", 1)[1].split("&", 1)[0]
+        if not sid:
+            continue
+        out.append({
+            "name": x.get("title", ""),
+            "album": "",
+            "duration": 0,
+            "singer": x.get("author", ""),
+            "id": "n" + sid,
+        })
+    return out
+
+
+def meting_detail(song_id: str):
+    q = urllib.parse.urlencode({"server": "netease", "type": "url", "id": song_id})
+    url, _ = http_get(f"{METING_API}?{q}")  # 302 Location 即真实音频地址
+    lyric = ""
+    q2 = urllib.parse.urlencode({"server": "netease", "type": "lrc", "id": song_id})
+    try:
+        _, body = http_get(f"{METING_API}?{q2}")
+        lyric = body.decode("utf-8", "replace")
+    except RuntimeError:
+        pass
+    return url or "", lyric
+
+
+def meting_playlist(playlist_id: str, limit: int):
+    q = urllib.parse.urlencode({"server": "netease", "type": "playlist", "id": playlist_id})
+    try:
+        arr = http_json(f"{METING_API}?{q}")
+    except RuntimeError:
+        return []
+    if not isinstance(arr, list):
+        return []
+    out = []
+    for x in arr[:limit]:
+        u = x.get("url") or ""
+        sid = u.split("id=", 1)[1].split("&", 1)[0] if "id=" in u else ""
+        if not sid:
+            continue
+        out.append({
+            "name": x.get("title", ""),
+            "album": "",
+            "duration": 0,
+            "singer": x.get("author", ""),
+            "id": "n" + sid,
+        })
+    return out
+
+
+# ---------------------------------------------------------------- 业务逻辑
+
+def do_search(keyword: str, page: int, size: int):
+    items = kuwo_search(keyword, page, size) if keyword else []
+    if len(items) < 3 and keyword:  # 酷我没结果时补网易云
+        seen = {i["name"] for i in items}
+        for x in meting_search(keyword):
+            if x["name"] not in seen:
+                items.append(x)
+    return items[:size] if size > 0 else items
+
+
+def do_detail(song_id: str):
+    sid = song_id.strip()
+    if sid.startswith("k"):
+        url, lyric = kuwo_detail(sid[1:])
+        if not url:  # 酷我拿不到就按网易云 id 再试一次
+            url, lyric = meting_detail(sid[1:])
+        return {"url": url, "lyric": lyric, "id": sid}
+    if sid.startswith("n"):
+        url, lyric = meting_detail(sid[1:])
+        return {"url": url, "lyric": lyric, "id": sid}
+    # 无前缀：先酷我后网易云
+    url, lyric = kuwo_detail(sid)
+    if url:
+        return {"url": url, "lyric": lyric, "id": sid}
+    url, lyric = meting_detail(sid)
+    return {"url": url, "lyric": lyric, "id": sid}
+
+
+def do_recommended(keyword: str, size: int):
+    if keyword:
+        return do_search(keyword, 1, size or 20)
+    items = meting_playlist(NETEASE_HOT_PLAYLIST, size or 20)
+    if not items:  # 榜单兜底失败就搜「热门歌曲」
+        items = do_search("热门歌曲", 1, size or 20)
+    return items
+
+
+# ---------------------------------------------------------------- HTTP 服务
+
+def envelope(code, data, message="success"):
+    return {"code": code, "message": message, "data": data}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MusicSrcBridge/1.0"
+
+    # -- 工具 --------------------------------------------------------------
+    def _send(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_key(self):
+        if not API_KEY:
+            return True
+        got = self.headers.get("ApiKey") or self.headers.get("apikey") or ""
+        return got == API_KEY
+
+    def _json_body(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b"{}"
+            return json.loads(raw.decode("utf-8", "replace"))
+        except Exception:
+            return {}
+
+    def _route(self, path: str):
+        seg = path.rstrip("/").rsplit("/", 1)[-1].lower()
+        return seg
+
+    # -- 路由 --------------------------------------------------------------
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, ApiKey")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        seg = self._route(u.path)
+        if seg in ("", "health", "ping"):
+            return self._send(envelope(200, {"service": "music-src-bridge", "ok": True}))
+        if seg != "getmusicdetail":
+            return self._send(envelope(400, None, f"unknown endpoint: {u.path}"), 200)
+        if not self._check_key():
+            return self._send(envelope(400, None, "invalid ApiKey"))
+        song_id = (parse_qs_id(u.query) or "").strip()
+        if not song_id:
+            return self._send(envelope(400, None, "缺少 id 参数"))
+        try:
+            data = do_detail(song_id)
+        except Exception as e:
+            return self._send(envelope(500, None, f"detail error: {e}"))
+        if not data.get("url") and not data.get("lyric"):
+            return self._send(envelope(400, None, f"no url for id={song_id}"))
+        return self._send(envelope(200, data))
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        seg = self._route(u.path)
+        # 容错：契约路径可能带前缀（如 /music/SearchMusicList），按结尾段识别
+        if seg not in ("searchmusiclist", "searchmusicrecommendedlist"):
+            if "recommended" in seg:
+                seg = "searchmusicrecommendedlist"
+            elif "searchmusiclist" in seg:
+                seg = "searchmusiclist"
+        body = self._json_body()
+        keyword = str(body.get("Keyword") or body.get("keyword") or "").strip()
+        if not self._check_key():
+            return self._send(envelope(400, None, "invalid ApiKey"))
+        try:
+            if seg == "searchmusicrecommendedlist":
+                size = int(body.get("Size") or 20)
+                data = do_recommended(keyword, size)
+            else:
+                page = int(body.get("Page") or 1)
+                size = int(body.get("Size") or 20)
+                if not keyword:
+                    return self._send(envelope(400, None, "缺少 Keyword"))
+                data = do_search(keyword, page, size)
+        except Exception as e:
+            return self._send(envelope(500, None, f"search error: {e}"))
+        return self._send(envelope(200, data))
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[bridge] %s %s\n" % (self.address_string(), fmt % args))
+
+
+def parse_qs_id(query: str):
+    qs = urllib.parse.parse_qs(query)
+    v = qs.get("id") or qs.get("Id")
+    return v[0] if v else ""
+
+
+def main():
+    global API_KEY
+    ap = argparse.ArgumentParser(description="小智自定义音乐源适配器")
+    ap.add_argument("--host", default="0.0.0.0")
+    # Render/HF 等平台会注入 PORT 环境变量，优先使用
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT") or 9123))
+    ap.add_argument("--key", default="", help="可选 ApiKey（云端请求头 ApiKey 需一致）")
+    a = ap.parse_args()
+    API_KEY = a.key
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    print(f"music-src-bridge listening on {a.host}:{a.port}  (ApiKey: {'on' if API_KEY else 'off'})")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
