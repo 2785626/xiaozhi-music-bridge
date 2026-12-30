@@ -337,7 +337,7 @@ button.ok{background:#1f7a4d;color:#fff}
 <p class="sub">在音流 App 里添加下面这个资料库（一次性配置）</p>
 <div class="card">
   <div class="row"><span class="k">类型</span><span class="v">Subsonic</span><button onclick="cp(this,'Subsonic')">复制</button></div>
-  <div class="row"><span class="k">服务器地址</span><span class="v">https://xiaozhi-music-hub.onrender.com</span><button onclick="cp(this,'https://xiaozhi-music-hub.onrender.com')">复制</button></div>
+  <div class="row"><span class="k">服务器地址</span><span class="v">http://nl-ams05.altare.global:31764</span><button onclick="cp(this,'http://nl-ams05.altare.global:31764')">复制</button></div>
   <div class="row"><span class="k">用户名</span><span class="v">admin</span><button onclick="cp(this,'admin')">复制</button></div>
   <div class="row"><span class="k">密码</span><span class="v">BezgWAAi3kj9N5fzjr2u</span><button onclick="cp(this,'BezgWAAi3kj9N5fzjr2u')">复制</button></div>
 </div>
